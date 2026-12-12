@@ -583,10 +583,10 @@ export default function App() {
     const lower = text.toLowerCase().trim();
 
     // Negative guard: if user is discussing app UI, PPT, code, errors, or factual queries, do NOT generate image
+    const hasExplicitPictureNoun = /\b(image|images|photo|photos|picture|pictures|pic|pics|wallpaper|wallpapers|portrait|poster|illustration|artwork|drawing|painting|sketch|avatar)\b/i.test(lower);
     if (
-      /\b(button|ppt|pptx|powerpoint|presentation|slides|voice|audio|mobile|phone|settings|password|error|code|python|script|program|website|table|solve|math|api key|not working|check it)\b/i.test(
-        lower
-      )
+      /\b(ppt|pptx|powerpoint|presentation|slides|voice|audio|api key|not working|check it)\b/i.test(lower) ||
+      (/\b(write code|python script|javascript|typescript|html|css|sql|compile|debug|function|algorithm|solve|math)\b/i.test(lower) && !hasExplicitPictureNoun)
     ) {
       return false;
     }
@@ -1317,7 +1317,7 @@ Regarding **"${cleanPrompt}"**, I analyzed the speech acoustics and frequency sp
       }
 
       // Neerav Jha / Neerav Jav (Clarification: Not our tester)
-      if (normLower.includes('neerav') || normLower.includes('jav')) {
+      if (/\bneerav\b|\bjav\b/i.test(normLower)) {
         return formatTextForAnswerMode(
           `**Neerav Jha (Neerav Jav)** is **not** a tester or team member of **LE FLOU** (**Arkeon Studios**).\n\n### 🛡️ Official Arkeon Studios Record:\n- **Status**: Neerav Jha / Neerav Jav is **not our tester**.\n- **Engineering & Testing**: **LE FLOU** was engineered, tested, and validated by **Arkeon Studios** — Founder **Faaris Hamdan**, CEO & Co-Founder **Yashwin Muthukrishnan**, and Managing Director (MD) **Mithran Prabakaran**.\n\n**Final Answer**: **Not a tester of LE FLOU**`,
           q,
@@ -1510,14 +1510,14 @@ Regarding **"${cleanPrompt}"**, I analyzed the speech acoustics and frequency sp
       }
       const combinedSystemInstruction = spaceContextParts.join('\n\n').trim() || undefined;
 
-      // Query LE FLOU AI Chat with 25s timeout so Gemini Deep Thinking / Research / Multimodal calls complete cleanly
+      // Query LE FLOU AI Chat with 35s timeout so Gemini Deep Thinking / Research / Code / Image calls complete cleanly
       const chatTimeoutId = setTimeout(() => {
         try {
           abortController.abort('timeout');
         } catch {
           // ignore
         }
-      }, 25000);
+      }, 35000);
 
       let response: Response | null = null;
       try {
@@ -1770,12 +1770,12 @@ Regarding **"${cleanPrompt}"**, I analyzed the speech acoustics and frequency sp
       }
 
       if (options?.canvasMode && assistantText && !containsExplicitContent(text)) {
-        const codeMatch = assistantText.match(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/);
+        const codeMatch = assistantText.match(/```([^\r\n`]*)\r?\n([\s\S]*?)```/);
         if (codeMatch) {
           setActiveCanvasArtifact({
             id: 'canvas_' + Date.now(),
             title: text.replace(/\[Canvas Mode:[^\]]*\]/gi, '').trim().slice(0, 42) || 'Canvas Code',
-            language: codeMatch[1] || 'typescript',
+            language: (codeMatch[1] || '').trim() || 'typescript',
             code: codeMatch[2],
           });
         } else {

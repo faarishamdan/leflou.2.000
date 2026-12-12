@@ -2,7 +2,7 @@ import express, { Request, Response } from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 dotenv.config();
 
@@ -84,13 +84,17 @@ async function callOpenRouterChatCompletion(
   messages: any[],
   systemInstruction: string,
   hasVision: boolean,
-  customHeaderKey?: string
+  customHeaderKey?: string,
+  options?: { isCodeOnly?: boolean; maxTokens?: number; timeoutMs?: number }
 ): Promise<{ text: string; model: string } | null> {
   const orKeys = getOpenRouterApiKeys(customHeaderKey);
   if (orKeys.length === 0) return null;
 
+  const isCode = Boolean(options?.isCodeOnly);
   const modelsToTry = hasVision
     ? ['google/gemini-2.5-flash-lite', 'meta-llama/llama-3.2-11b-vision-instruct', 'openrouter/free']
+    : isCode
+    ? ['qwen/qwen-2.5-coder-32b-instruct', 'meta-llama/llama-3.3-70b-instruct', 'openai/gpt-4o-mini', 'google/gemini-2.5-flash-lite']
     : ['google/gemini-2.5-flash-lite', 'meta-llama/llama-3.3-70b-instruct', 'mistralai/mistral-small-3', 'openrouter/free'];
 
   const formattedOrMessages: any[] = [
@@ -128,16 +132,18 @@ async function callOpenRouterChatCompletion(
     }),
   ];
 
-  // Race primary key across models concurrently (strictly < 4.5s max so total response is always < 10s)
+  // Race active key across models concurrently with full output budget for complete code & large answers
   const activeKeys = orKeys.slice(0, 2);
   const raceTasks: Promise<{ text: string; model: string }>[] = [];
+  const timeoutMs = options?.timeoutMs || (isCode ? 16000 : 14000);
+  const maxTokens = options?.maxTokens || (isCode ? 4096 : 3072);
 
   for (const key of activeKeys) {
     for (const model of modelsToTry) {
       raceTasks.push(
         (async () => {
           const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 4500);
+          const timer = setTimeout(() => controller.abort(), timeoutMs);
           try {
             const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
               method: 'POST',
@@ -151,8 +157,8 @@ async function callOpenRouterChatCompletion(
               body: JSON.stringify({
                 model,
                 messages: formattedOrMessages,
-                temperature: 0.4,
-                max_tokens: 800,
+                temperature: isCode ? 0.15 : 0.35,
+                max_tokens: maxTokens,
               }),
             });
             clearTimeout(timer);
@@ -1271,24 +1277,18 @@ async function generateOpenRouterImage(
     : '1:1';
 
   const imageChatModels = [
-    'google/gemini-2.5-flash-image-preview',
     'google/gemini-2.5-flash-image',
+    'google/gemini-3.1-flash-image-preview',
     'openai/gpt-5-image-mini',
     'black-forest-labs/flux.2-pro',
-    'sourceful/riverflow-v2-fast',
-  ];
-
-  const imageGenModels = [
-    'black-forest-labs/flux-1-schnell',
-    'black-forest-labs/flux.2-pro',
-    'stabilityai/stable-diffusion-xl-base-1.0',
+    'black-forest-labs/flux.2-klein-4b',
+    'bytedance-seed/seedream-4.5',
   ];
 
   for (const activeKey of orKeys.slice(0, 2)) {
-    // 1. OpenRouter Chat Completions with native image modality (generous 35s timeout for AI rendering)
     const tryChatModel = async (model: string): Promise<{ url: string; model: string }> => {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 35000);
+      const timer = setTimeout(() => controller.abort(), 25000);
       try {
         const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
           method: 'POST',
@@ -1304,7 +1304,7 @@ async function generateOpenRouterImage(
             messages: [
               {
                 role: 'user',
-                content: `Create an original, purely AI-generated high-resolution artwork image of: ${prompt}. Aspect ratio: ${validAspect}.`,
+                content: `Generate an original, high-resolution artwork image of: ${prompt}. Aspect ratio: ${validAspect}.`,
               },
             ],
             modalities: ['image', 'text'],
@@ -1392,50 +1392,8 @@ async function generateOpenRouterImage(
       }
     };
 
-    // 2. OpenRouter /images/generations endpoint
-    const tryGenModel = async (model: string): Promise<{ url: string; model: string }> => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 35000);
-      try {
-        const res = await fetch('https://openrouter.ai/api/v1/images/generations', {
-          method: 'POST',
-          signal: controller.signal,
-          headers: {
-            Authorization: `Bearer ${activeKey}`,
-            'Content-Type': 'application/json',
-            'HTTP-Referer': 'https://leflouai.com',
-            'X-Title': 'LE FLOU AI',
-          },
-          body: JSON.stringify({
-            model,
-            prompt: `Original high-resolution AI artwork: ${prompt}`,
-            n: 1,
-            size: validAspect === '16:9' ? '1280x720' : validAspect === '9:16' ? '720x1280' : '1024x1024',
-          }),
-        });
-        clearTimeout(timer);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data: any = await res.json();
-        const first = data?.data?.[0];
-        if (first?.b64_json) {
-          return { url: `data:image/png;base64,${first.b64_json}`, model: `openrouter/${model}` };
-        }
-        if (first?.url) {
-          const dUrl = await fetchImageAsDataUrl(first.url, 10000);
-          if (dUrl) return { url: dUrl, model: `openrouter/${model}` };
-        }
-        throw new Error('No AI image in generations response');
-      } catch (err) {
-        clearTimeout(timer);
-        throw err;
-      }
-    };
-
     try {
-      const result = await Promise.any([
-        ...imageChatModels.map((m) => tryChatModel(m)),
-        ...imageGenModels.map((m) => tryGenModel(m)),
-      ]);
+      const result = await Promise.any(imageChatModels.map((m) => tryChatModel(m)));
       if (result?.url) return result;
     } catch {
       // try next key
@@ -1511,6 +1469,8 @@ async function resolveServerHighResImage(
   const normalizedMode: 'hybrid' | 'ai' | 'real' =
     imageMode === 'ai' || imageMode === 'real' ? imageMode : 'hybrid';
 
+  let aiProviderFailureReason: string | null = null;
+
   const runAiImageProviders = async (): Promise<{ url: string; model: string; sourceType: 'ai' } | null> => {
     const aiTasks: Promise<{ url: string; model: string; sourceType: 'ai' }>[] = [];
 
@@ -1527,51 +1487,58 @@ async function resolveServerHighResImage(
 
     const geminiKeys = getCandidateApiKeys(customHeaderKey);
     if (geminiKeys.length > 0) {
-      const ai = getAiClientForKey(geminiKeys[0]);
-      for (const geminiModel of ['gemini-3.1-flash-lite-image', 'gemini-nano-banana-3']) {
-        aiTasks.push(
-          (async () => {
-            let timer: ReturnType<typeof setTimeout> | null = null;
-            try {
-              const timeoutPromise = new Promise<never>((_, reject) => {
-                timer = setTimeout(() => reject(new Error(`${geminiModel} timeout`)), 20000);
-              });
-              const imageConfig: Record<string, any> = {
-                aspectRatio: validAspect,
-              };
-              if (geminiModel === 'gemini-nano-banana-3') {
-                imageConfig.imageSize = '1K';
-              }
-              const apiPromise = ai.models.generateContent({
-                model: geminiModel,
-                contents: {
-                  parts: [{ text: enhancedPrompt }],
-                },
-                config: {
-                  imageConfig,
-                },
-              });
-              const response: any = await Promise.race([apiPromise, timeoutPromise]);
-              if (timer) clearTimeout(timer);
-              const parts = response?.candidates?.[0]?.content?.parts || [];
-              for (const part of parts) {
-                if (part?.thought) continue;
-                if (part?.inlineData?.data) {
-                  const mime = part.inlineData.mimeType || 'image/png';
-                  return {
-                    url: `data:${mime};base64,${part.inlineData.data}`,
-                    model: geminiModel,
-                    sourceType: 'ai' as const,
-                  };
+      for (const gKey of geminiKeys.slice(0, 2)) {
+        const ai = getAiClientForKey(gKey);
+        for (const geminiModel of ['gemini-3.1-flash-lite-image', 'gemini-nano-banana-3']) {
+          aiTasks.push(
+            (async () => {
+              let timer: ReturnType<typeof setTimeout> | null = null;
+              try {
+                const timeoutPromise = new Promise<never>((_, reject) => {
+                  timer = setTimeout(() => reject(new Error(`${geminiModel} timeout`)), 22000);
+                });
+                const imageConfig: Record<string, any> = {
+                  aspectRatio: validAspect,
+                };
+                if (geminiModel === 'gemini-nano-banana-3') {
+                  imageConfig.imageSize = '1K';
                 }
+                const apiPromise = ai.models.generateContent({
+                  model: geminiModel,
+                  contents: {
+                    parts: [{ text: enhancedPrompt }],
+                  },
+                  config: {
+                    imageConfig,
+                  },
+                });
+                const response: any = await Promise.race([apiPromise, timeoutPromise]);
+                if (timer) clearTimeout(timer);
+                const parts = response?.candidates?.[0]?.content?.parts || [];
+                for (const part of parts) {
+                  if (part?.thought) continue;
+                  if (part?.inlineData?.data) {
+                    const mime = part.inlineData.mimeType || 'image/png';
+                    return {
+                      url: `data:${mime};base64,${part.inlineData.data}`,
+                      model: geminiModel,
+                      sourceType: 'ai' as const,
+                    };
+                  }
+                }
+                throw new Error(`No image data returned from ${geminiModel}`);
+              } catch (err: any) {
+                if (timer) clearTimeout(timer);
+                const msg = String(err?.message || err || '');
+                if (/PERMISSION_DENIED|403|billing|paid tier|API_KEY_INVALID|RESOURCE_EXHAUSTED|429/i.test(msg)) {
+                  aiProviderFailureReason =
+                    'Gemini image models require a billing-enabled (paid) API key in Settings > Secrets.';
+                }
+                throw err;
               }
-              throw new Error(`No image data returned from ${geminiModel}`);
-            } catch (err) {
-              if (timer) clearTimeout(timer);
-              throw err;
-            }
-          })()
-        );
+            })()
+          );
+        }
       }
     }
 
@@ -1582,7 +1549,7 @@ async function resolveServerHighResImage(
           return winner;
         }
       } catch {
-        // fall through to digital art engine
+        // handled below
       }
     }
 
@@ -1617,7 +1584,7 @@ async function resolveServerHighResImage(
     }
   }
 
-  // 2. AI IMAGE MODE (Generative AI + HD Digital Art)
+  // 2. AI IMAGE MODE (Generative AI + HD Digital Art — always delivers with existing or paid API keys)
   if (normalizedMode === 'ai') {
     const aiWinner = await runAiImageProviders();
     if (aiWinner?.url) {
@@ -1631,7 +1598,6 @@ async function resolveServerHighResImage(
         sourceType: 'ai',
       };
     }
-    // Fallback to Wallhaven HD AI/Digital Art, then Openverse/Wikimedia
     const wallhavenUrl = await searchWallhavenDataUrl(cleanSubject, variationOffset, style === 'photorealistic' ? 'cyberpunk' : style);
     if (wallhavenUrl) {
       return {
@@ -1644,41 +1610,41 @@ async function resolveServerHighResImage(
         sourceType: 'ai',
       };
     }
-    const realFallback = await searchRealPhotoDataUrl(cleanSubject, validAspect, variationOffset, style);
-    if (realFallback?.url) {
+    const realAiFallback = await searchRealPhotoDataUrl(cleanSubject, validAspect, variationOffset, style);
+    if (realAiFallback?.url) {
       return {
-        url: realFallback.url,
+        url: realAiFallback.url,
         enhancedPrompt,
         cleanSubject,
         style,
         aspectRatio: validAspect,
-        model: realFallback.model,
+        model: realAiFallback.model,
         sourceType: 'real',
       };
     }
   }
 
-  // 3. HYBRID REAL + AI MODE (Default: Intelligent Real Photo + AI Image Racing)
+  // 3. HYBRID REAL + AI MODE (Default: Always try real AI Image Generation FIRST so prompt subjects generate accurately)
+  const aiPrimary = await runAiImageProviders();
+  if (aiPrimary?.url) {
+    return {
+      url: aiPrimary.url,
+      enhancedPrompt,
+      cleanSubject,
+      style,
+      aspectRatio: validAspect,
+      model: aiPrimary.model,
+      sourceType: 'ai',
+    };
+  }
+
   const isArtisticPrompt =
     ['anime', 'cyberpunk', 'oil-painting', 'surreal', 'tokyo-noir'].includes(style) ||
     /\b(anime|manga|cyberpunk|surreal|fantasy|dragon|celestial|dreamscape|illustration|painting|sketch|sci-fi|floating city|samurai)\b/i.test(
       lowerSub
     );
 
-  // If artistic/imaginary, prioritize AI providers + Wallhaven artwork; otherwise race AI + Real Photography
   if (isArtisticPrompt) {
-    const aiRes = await runAiImageProviders();
-    if (aiRes?.url) {
-      return {
-        url: aiRes.url,
-        enhancedPrompt,
-        cleanSubject,
-        style,
-        aspectRatio: validAspect,
-        model: aiRes.model,
-        sourceType: 'ai',
-      };
-    }
     const whArt = await searchWallhavenDataUrl(cleanSubject, variationOffset, style);
     if (whArt) {
       return {
@@ -1693,35 +1659,17 @@ async function resolveServerHighResImage(
     }
   }
 
-  // Race Real Photo Engine + AI Engine concurrently in Hybrid mode for instant high-res delivery
-  const hybridTasks: Promise<{ url: string; model: string; sourceType: 'ai' | 'real' }>[] = [
-    (async () => {
-      const aiRes = await runAiImageProviders();
-      if (aiRes?.url) return aiRes;
-      throw new Error('AI image provider skipped');
-    })(),
-    (async () => {
-      const realRes = await searchRealPhotoDataUrl(cleanSubject, validAspect, variationOffset, style);
-      if (realRes?.url) return { ...realRes, sourceType: 'real' as const };
-      throw new Error('Real photo search empty');
-    })(),
-  ];
-
-  try {
-    const winner = await Promise.any(hybridTasks);
-    if (winner?.url && winner.url.startsWith('data:image/') && !winner.url.startsWith('data:image/svg+xml')) {
-      return {
-        url: winner.url,
-        enhancedPrompt,
-        cleanSubject,
-        style,
-        aspectRatio: validAspect,
-        model: winner.model,
-        sourceType: winner.sourceType,
-      };
-    }
-  } catch {
-    // Fall through to procedural raster fallback below
+  const realFallback = await searchRealPhotoDataUrl(cleanSubject, validAspect, variationOffset, style);
+  if (realFallback?.url) {
+    return {
+      url: realFallback.url,
+      enhancedPrompt,
+      cleanSubject,
+      style,
+      aspectRatio: validAspect,
+      model: realFallback.model,
+      sourceType: 'real',
+    };
   }
 
   // Final deterministic procedural SVG->Data URL safety net if external networks are completely offline
@@ -3470,30 +3418,63 @@ function detectCodeOnlyRequest(text: string, explicitCodeOnly = false): boolean 
   if (/\b(only code|code only|just code|no explanation|without explanation|raw code|only program|only script)\b/i.test(lower)) {
     return true;
   }
+  const asksForMediaOrSlides =
+    /\b(image|images|photo|photos|picture|pictures|pic|pics|wallpaper|portrait|poster|illustration|artwork|drawing|painting|sketch|avatar|logo|ppt|pptx|powerpoint|slides|slide deck|presentation)\b/i.test(
+      lower
+    ) && !/\b(html|css|svg|code|script|program|react|component|canvas)\b/i.test(lower);
+  if (asksForMediaOrSlides) return false;
+
+  const asksForProseOrReport =
+    /\b(report|whitepaper|case study|executive summary|research paper|audit report|market analysis|essay|article|proposal|summary|brief|review|study guide|notes)\b/i.test(
+      lower
+    ) && !/\b(code only|only code|just code|write code|python script|generate code)\b/i.test(lower);
+  if (asksForProseOrReport) return false;
+
   const asksForExplanation =
-    /\b(explain|what is|how does|why does|difference between|compare|tutorial|study|teach me|theory)\b/i.test(lower);
+    /\b(explain|what is|how does|why does|difference between|compare|tutorial|study|teach me|theory)\b/i.test(lower) &&
+    !/\b(write|create|generate|make|build|implement|fix|debug|refactor)\b/i.test(lower);
   if (asksForExplanation) return false;
 
-  const hasBuildVerb =
-    /^(write|create|generate|make|build|give me|implement|code|develop)\b/i.test(lower) ||
-    /\b(write|create|generate|make|build|implement)\s+(a\s+|an\s+|the\s+|some\s+|me\s+)?([a-z0-9_+#.-]+\s+){0,3}(code|script|program|function|class|algorithm|snippet|component|api|app|website|html|css|sql|query|regex)\b/i.test(
+  const hasBuildOrFixVerb =
+    /^(write|create|generate|make|build|give me|implement|code|develop|fix|debug|refactor|optimize|convert|complete|solve in code)\b/i.test(lower) ||
+    /\b(write|create|generate|make|build|implement|fix|debug|refactor|convert)\s+(a\s+|an\s+|the\s+|some\s+|me\s+|this\s+)?([a-z0-9_+#.-]+\s+){0,3}(code|script|program|function|class|algorithm|snippet|component|api|app|website|html|css|sql|query|regex|bug|error)\b/i.test(
       lower
     );
   const hasCodingTarget =
-    /\b(code|script|program|function|class|algorithm|snippet|python|javascript|typescript|java|c\+\+|cpp|c#|csharp|rust|golang|go\b|php|swift|kotlin|dart|ruby|sql|bash|html|css|react|tsx|jsx|json|express|node)\b/i.test(
+    /\b(code|script|program|function|class|method|algorithm|snippet|component|api|server|endpoint|database|query|regex|calculator|todo|snake|tic tac toe|game|dashboard|form|navbar|python|javascript|typescript|java|c\+\+|cpp|c#|csharp|rust|golang|go\b|php|swift|kotlin|dart|ruby|sql|bash|html|css|react|tsx|jsx|json|express|node)\b/i.test(
       lower
     );
-  return hasBuildVerb && hasCodingTarget;
+  const directLangTopic =
+    /^(python|javascript|typescript|java|c\+\+|cpp|c#|csharp|rust|go|php|swift|kotlin|dart|ruby|sql|bash|html|css|react)\s+(code|program|script|function|class|algorithm|example|app|component|game|sort|search|api|calculator|todo|fibonacci|factorial)\b/i.test(
+      lower
+    );
+  return (hasBuildOrFixVerb && hasCodingTarget) || directLangTopic;
 }
 
 function extractCodeOnlyOutput(rawText: string): string {
   const trimmed = (rawText || '').trim();
   if (!trimmed) return trimmed;
-  const blocks = [...trimmed.matchAll(/```[a-zA-Z0-9_+-]*\n[\s\S]*?```/g)].map((m) => m[0].trim());
+  const blocks = [...trimmed.matchAll(/```([a-zA-Z0-9_+#.-]*)[ \t]*\r?\n([\s\S]*?)```/g)].map(
+    (m) => `\`\`\`${(m[1] || '').trim()}\n${m[2].replace(/\s+$/, '')}\n\`\`\``
+  );
   if (blocks.length > 0) {
     return blocks.join('\n\n');
   }
-  return trimmed;
+  // Handle unclosed trailing code fence if model stopped at token boundary
+  const unclosedMatch = trimmed.match(/^```([a-zA-Z0-9_+#.-]*)[ \t]*\r?\n([\s\S]+)$/);
+  if (unclosedMatch) {
+    return `\`\`\`${(unclosedMatch[1] || '').trim()}\n${unclosedMatch[2].replace(/\s+$/, '')}\n\`\`\``;
+  }
+  // If raw unfenced code was returned, detect language and wrap cleanly so UI renders copyable code block
+  let lang = 'code';
+  if (/<!doctype html>|<html\b/i.test(trimmed)) lang = 'html';
+  else if (/\bdef\s+\w+\s*\(|\bimport\s+\w+|if\s+__name__\s*==\s*['"]__main__['"]/.test(trimmed)) lang = 'python';
+  else if (/\binterface\s+\w+|\btype\s+\w+\s*=|:\s*(string|number|boolean)\b/.test(trimmed)) lang = 'typescript';
+  else if (/\b(const|let|function|export|import)\b/.test(trimmed)) lang = 'javascript';
+  else if (/#include\s*</.test(trimmed)) lang = 'cpp';
+  else if (/\bpublic\s+class\s+\w+/.test(trimmed)) lang = 'java';
+  else if (/\bSELECT\b[\s\S]*\bFROM\b|\bCREATE\s+TABLE\b/i.test(trimmed)) lang = 'sql';
+  return `\`\`\`${lang}\n${trimmed}\n\`\`\``;
 }
 
 // Chat endpoint (multimodal: text, image, audio)
@@ -3535,6 +3516,11 @@ app.post('/api/chat', async (req: Request, res: Response) => {
       (lastUserMsg?.audioFiles && Array.isArray(lastUserMsg.audioFiles) && lastUserMsg.audioFiles.length > 0) ||
       Boolean(lastUserMsg?.audio);
     const isCodeOnly = detectCodeOnlyRequest(userPrompt, Boolean(codeOnly));
+    const isReportRequest =
+      !isCodeOnly &&
+      /\b(report|whitepaper|case study|executive summary|research paper|audit report|market analysis|project report|lab report|technical report|status report|business report|annual report|detailed report)\b/i.test(
+        lowerPrompt
+      );
 
     // 1. Explicit / NSFW / Harmful content safety guard (Strict zero-tolerance)
     if (isExplicitOrUnsafeText(userPrompt)) {
@@ -3711,13 +3697,10 @@ app.post('/api/chat', async (req: Request, res: Response) => {
       (!hasUploadedFilesOrImages &&
         !isQuestionOrChatMeta &&
         hasExplicitImageKeywords &&
+        !isCodeOnly &&
         !lowerPrompt.includes('ppt') &&
         !lowerPrompt.includes('presentation') &&
-        !lowerPrompt.includes('slides') &&
-        !lowerPrompt.includes('code') &&
-        !lowerPrompt.includes('python') &&
-        !lowerPrompt.includes('script') &&
-        !lowerPrompt.includes('program'));
+        !lowerPrompt.includes('slides'));
 
     if (isImageIntent) {
       let detectedChatStyle = 'photorealistic';
@@ -3882,7 +3865,9 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     }
 
     const answerModeDirective = isCodeOnly
-      ? `\n\nCRITICAL CODE-ONLY DIRECTIVE: The user wants ONLY runnable source code—NOT a prompt, NOT conversational filler, and NOT explanations. Output ONLY the complete, clean, production-ready code inside a single fenced code block (\`\`\`language\n...\n\`\`\`). Do not include any intro text, headings, bullet lists, or commentary outside the code block.`
+      ? `\n\nCRITICAL CODE-ONLY DIRECTIVE: Output ONE complete, self-contained, bug-free, directly runnable solution inside a single fenced code block (\`\`\`language\n...\n\`\`\`). Verify all imports, variable names, types, edge cases, and closing brackets/tags. NEVER use TODO placeholders, NEVER truncate, and NEVER include intro text, prompts, headings, or commentary outside the code block.`
+      : isReportRequest
+      ? `\n\nCRITICAL REPORT DIRECTIVE: Write a complete, publication-grade Markdown report tailored 100% to every specific topic, requirement, comparison, metric, and instruction in the user's prompt. Include: a clear # Report Title, an *italic executive subtitle*, ## 1. Executive Summary, ## 2. Detailed Findings & Analysis (with concrete prompt-grounded facts, structured subsections, and Markdown tables where useful), ## 3. Risks, Challenges & Mitigation, and ## 4. Actionable Recommendations & Conclusion.`
       : mode === 'one-word'
       ? `\n\nCRITICAL ANSWER FORMAT DIRECTIVE: The user selected "IN ONE WORD" mode. Respond with ONLY ONE SINGLE WORD (or single name/number) in bold.`
       : mode === 'small'
@@ -3915,10 +3900,11 @@ app.post('/api/chat', async (req: Request, res: Response) => {
       .join('');
 
     const defaultSystemInstruction = isCodeOnly
-      ? `You are LE FLOU Code Engine in STRICT CODE-ONLY MODE.\n` +
-        `1. Output ONLY complete, runnable, clean source code inside a fenced markdown code block (\`\`\`language\n...\n\`\`\`).\n` +
-        `2. NEVER rewrite or echo a prompt, NEVER include greeting/intro text, NEVER include explanations or bullet lists outside the code block.\n` +
-        `3. Strictly refuse sexually explicit, NSFW, CSAM, or malicious/malware prompts.` +
+      ? `You are LE FLOU Code Engine, an elite staff software engineer in STRICT CODE-ONLY MODE.\n` +
+        `1. Output ONLY complete, bug-free, directly runnable source code inside a fenced markdown code block (\`\`\`language\n...\n\`\`\`).\n` +
+        `2. Double-check syntax, imports, types, edge cases, and completeness before emitting.\n` +
+        `3. NEVER rewrite or echo a prompt, NEVER include greeting/intro text, NEVER include explanations or bullet lists outside the code block.\n` +
+        `4. Strictly refuse sexually explicit, NSFW, CSAM, or malicious/malware prompts.` +
         activeFeatureDirective +
         answerModeDirective
       : `You are LE FLOU by Arkeon Studios, an accurate, comprehensive, multimodal AI assistant in 2026.\n` +
@@ -4080,8 +4066,8 @@ app.post('/api/chat', async (req: Request, res: Response) => {
       (systemInstruction ? `\n\nAdditional Context:\n${systemInstruction}` : '');
 
     // Query Gemini 4 Hydrogen (with native Google Search grounding when Web Search / Deep Research is enabled) & OpenRouter in parallel
-    const useSearchGrounding = Boolean((webSearch || deepResearch) && !hasUploadedFilesOrImages);
-    const desiredThinkingLevel = thinkMode || deepResearch ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW;
+    const useSearchGrounding = Boolean((webSearch || deepResearch) && !hasUploadedFilesOrImages && !isCodeOnly);
+    const desiredThinkingLevel = thinkMode || deepResearch || isCodeOnly ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW;
 
     if (availableKeys.length > 0) {
       for (const apiKey of availableKeys.slice(0, 2)) {
@@ -4170,7 +4156,12 @@ app.post('/api/chat', async (req: Request, res: Response) => {
         messages,
         effectiveSystemInstruction,
         hasMultimodalParts,
-        customHeaderKey
+        customHeaderKey,
+        {
+          isCodeOnly,
+          maxTokens: isCodeOnly || isReportRequest ? 4096 : 3072,
+          timeoutMs: isCodeOnly || isReportRequest ? 18000 : 14000,
+        }
       );
       if (orResult && orResult.text) {
         generatedText = orResult.text;
@@ -6422,15 +6413,16 @@ app.post('/api/generate-document', async (req: Request, res: Response) => {
         ? '1,600–2,400 words with deep subsections, comparison tables, concrete examples, and an implementation roadmap'
         : '1,000–1,400 words with thorough analysis, clear headings, bullet takeaways, and concrete facts';
 
-    const systemPrompt = `You are LE FLOU Forge Document Architect — writing polished, publication-ready ${typeLabel} documents at ChatGPT Pro & Gemini Deep Research quality.
+    const systemPrompt = `You are LE FLOU Forge Document Architect — writing polished, publication-ready ${typeLabel} documents directly tailored to the user's exact prompt and requirements.
 Formatting Rules:
+- Stay 100% grounded in the specific subject, scope, comparisons, metrics, regions, and instructions given in the prompt—never use generic filler templates.
 - Output clean, beautifully structured Markdown starting with a compelling # Document Title and a short italic executive subtitle line.
-- Organize into clear ## Major Sections and ### Subsections with rich paragraphs, bold lead-in bullet points, Markdown comparison tables where helpful, real-world facts/metrics, and a crisp ## Key Takeaways / Next Steps section at the end.
+- Organize into clear ## Major Sections and ### Subsections with rich paragraphs, bold lead-in bullet points, Markdown comparison tables where helpful, real-world facts/metrics, and a crisp ## Key Takeaways / Recommendations section at the end.
 - Tone: ${tone}. Target depth: ${lengthGuide}.
 - Never wrap the entire response in triple-backtick code fences.`;
 
-    const userPrompt = `Write a complete ${typeLabel} on the topic: "${cleanTopic}".${
-      String(instructions || '').trim() ? `\n\nAdditional requirements & context:\n${String(instructions).trim()}` : ''
+    const userPrompt = `Write a complete ${typeLabel} strictly tailored to this prompt: "${cleanTopic}".${
+      String(instructions || '').trim() ? `\n\nMandatory prompt requirements & instructions to cover in detail:\n${String(instructions).trim()}` : ''
     }`;
 
     const customHeaderKey =
@@ -6449,7 +6441,7 @@ Formatting Rules:
             let timer: ReturnType<typeof setTimeout> | null = null;
             try {
               const timeoutP = new Promise<never>((_, rej) => {
-                timer = setTimeout(() => rej(new Error('Gemini document timeout')), 13000);
+                timer = setTimeout(() => rej(new Error('Gemini document timeout')), 20000);
               });
               const callP = client.models.generateContent({
                 model,
@@ -6480,11 +6472,11 @@ Formatting Rules:
 
     if (orKeys.length > 0) {
       const orKey = orKeys[0];
-      for (const orModel of ['google/gemini-2.5-flash-lite', 'openai/gpt-4o-mini', 'meta-llama/llama-3.3-70b-instruct']) {
+      for (const orModel of ['meta-llama/llama-3.3-70b-instruct', 'openai/gpt-4o-mini', 'google/gemini-2.5-flash-lite']) {
         tasks.push(
           (async () => {
             const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 13000);
+            const timer = setTimeout(() => controller.abort(), 20000);
             try {
               const orRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
                 method: 'POST',
@@ -6501,7 +6493,8 @@ Formatting Rules:
                     { role: 'system', content: systemPrompt },
                     { role: 'user', content: userPrompt },
                   ],
-                  max_tokens: 3600,
+                  temperature: 0.3,
+                  max_tokens: 4096,
                 }),
               });
               clearTimeout(timer);
@@ -6528,7 +6521,7 @@ Formatting Rules:
         const winner = await Promise.race([
           Promise.any(tasks),
           new Promise<never>((_, rej) => {
-            globalDocTimer = setTimeout(() => rej(new Error('Document global deadline')), 14000);
+            globalDocTimer = setTimeout(() => rej(new Error('Document global deadline')), 22000);
           }),
         ]);
         if (globalDocTimer) clearTimeout(globalDocTimer);
@@ -7377,6 +7370,9 @@ app.post('/api/generate-code', async (req: Request, res: Response) => {
 
     const normalizedFramework = String(framework || 'auto').toLowerCase().trim();
     const LANG_FILE_MAP: Record<string, { ext: string; filename: string; label: string }> = {
+      html: { ext: 'html', filename: 'index.html', label: 'HTML5 + CSS3 + JavaScript' },
+      react: { ext: 'tsx', filename: 'App.tsx', label: 'React + TypeScript' },
+      css: { ext: 'css', filename: 'styles.css', label: 'CSS3' },
       python: { ext: 'py', filename: 'main.py', label: 'Python' },
       javascript: { ext: 'js', filename: 'index.js', label: 'JavaScript' },
       typescript: { ext: 'ts', filename: 'app.ts', label: 'TypeScript' },
@@ -7435,29 +7431,75 @@ Return ONLY raw valid JSON matching this exact schema:
 
     const parseJsonResult = (raw: string): any | null => {
       if (!raw) return null;
-      const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
+      // 1. Check structured metadata + fenced code block (TITLE: ... \n ```lang\n...\n```)
+      const nonJsonBlocks = [...raw.matchAll(/```([a-zA-Z0-9_+#.-]*)[ \t]*\r?\n([\s\S]*?)```/g)].filter(
+        (m) => (m[1] || '').toLowerCase() !== 'json'
+      );
+      if (nonJsonBlocks.length > 0) {
+        const best = nonJsonBlocks.reduce((a, b) => (b[2].length > a[2].length ? b : a));
+        const detectedLang = (best[1] || (isAuto ? 'python' : normalizedFramework)).toLowerCase();
+        const titleLine = raw.match(/^TITLE:\s*(.+)$/im)?.[1]?.trim();
+        const summaryLine = raw.match(/^SUMMARY:\s*(.+)$/im)?.[1]?.trim();
+        const filenameLine = raw.match(/^FILENAME:\s*(.+)$/im)?.[1]?.trim();
+        const langLine = raw.match(/^LANGUAGE:\s*(.+)$/im)?.[1]?.trim()?.toLowerCase();
+        const finalLang = langLine || detectedLang;
+        if (best[2] && best[2].trim().length > 10) {
+          return {
+            title: titleLine || cleanPrompt.slice(0, 40),
+            summary: summaryLine || 'Generated clean source code ready to edit and export.',
+            language: finalLang,
+            filename: filenameLine || LANG_FILE_MAP[finalLang]?.filename || targetFilename,
+            code: best[2].trim(),
+          };
+        }
+      }
+
+      // 2. Standard JSON response (from Gemini responseSchema or JSON models)
+      const cleaned = raw.replace(/^```(?:json)?[ \t]*\r?\n?/i, '').replace(/```\s*$/i, '').trim();
       const first = cleaned.indexOf('{');
       const last = cleaned.lastIndexOf('}');
       if (first !== -1 && last > first) {
         try {
-          return JSON.parse(cleaned.slice(first, last + 1));
+          const obj = JSON.parse(cleaned.slice(first, last + 1));
+          if (obj && typeof obj.code === 'string' && obj.code.trim().length > 10) {
+            return obj;
+          }
         } catch {
-          // fall through to code fence extraction
+          // fall through to resilient extraction
         }
       }
-      const codeMatch = raw.match(/```([a-zA-Z0-9_+-]*)\s*([\s\S]*?)```/);
-      if (codeMatch && codeMatch[2]) {
-        const detectedLang = (codeMatch[1] || (isAuto ? 'python' : normalizedFramework)).toLowerCase();
-        return {
-          title: cleanPrompt.slice(0, 36),
-          summary: 'Generated clean source code ready to edit and export.',
-          language: detectedLang,
-          filename: LANG_FILE_MAP[detectedLang]?.filename || targetFilename,
-          code: codeMatch[2].trim(),
-        };
+
+      // 3. Resilient extraction if JSON had literal newlines inside "code"
+      const jsonCodeField = cleaned.match(/"code"\s*:\s*"([\s\S]+?)"\s*(?:,\s*"[a-zA-Z_]+"\s*:|\}\s*$)/);
+      if (jsonCodeField && jsonCodeField[1]) {
+        const unescaped = jsonCodeField[1]
+          .replace(/\\n/g, '\n')
+          .replace(/\\t/g, '\t')
+          .replace(/\\"/g, '"')
+          .replace(/\\\\/g, '\\');
+        if (unescaped.trim().length > 10) {
+          return {
+            title: cleaned.match(/"title"\s*:\s*"([^"]+)"/)?.[1] || cleanPrompt.slice(0, 36),
+            summary: cleaned.match(/"summary"\s*:\s*"([^"]+)"/)?.[1] || 'Generated clean source code ready to edit and export.',
+            language: cleaned.match(/"language"\s*:\s*"([^"]+)"/)?.[1] || (isAuto ? 'python' : normalizedFramework),
+            filename: cleaned.match(/"filename"\s*:\s*"([^"]+)"/)?.[1] || targetFilename,
+            code: unescaped,
+          };
+        }
       }
       return null;
     };
+
+    const orSystemDirective = `You are LE FLOU Code Studio, an elite polyglot software engineer fluent in EVERY programming language.
+Generate clean, complete, bug-free, directly runnable source code in ${targetLabel}.
+Format your response EXACTLY like this (no extra text before or after):
+TITLE: Short Project Title (2-5 words)
+LANGUAGE: ${isAuto ? 'detected-language-lowercase' : normalizedFramework}
+FILENAME: ${isAuto ? 'appropriate_filename.ext' : targetFilename}
+SUMMARY: 1-2 clear sentences explaining what was built or updated.
+\`\`\`${isAuto ? 'language' : normalizedFramework}
+// complete runnable source code here
+\`\`\``;
 
     const orKeys = getOpenRouterApiKeys(customHeaderKey);
     const codeTasks: Promise<{
@@ -7476,7 +7518,7 @@ Return ONLY raw valid JSON matching this exact schema:
             let timer: ReturnType<typeof setTimeout> | null = null;
             try {
               const timeoutP = new Promise<never>((_, rej) => {
-                timer = setTimeout(() => rej(new Error('Code generation timeout')), 12000);
+                timer = setTimeout(() => rej(new Error('Code generation timeout')), 18000);
               });
               const apiP = client.models.generateContent({
                 model: modelName,
@@ -7484,13 +7526,24 @@ Return ONLY raw valid JSON matching this exact schema:
                 config: {
                   systemInstruction: systemDirective,
                   responseMimeType: 'application/json',
-                  thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      title: { type: Type.STRING },
+                      summary: { type: Type.STRING },
+                      language: { type: Type.STRING },
+                      filename: { type: Type.STRING },
+                      code: { type: Type.STRING },
+                    },
+                    required: ['title', 'summary', 'language', 'filename', 'code'],
+                  },
+                  thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
                 },
               });
               const response = await Promise.race([apiP, timeoutP]);
               if (timer) clearTimeout(timer);
               const parsed = parseJsonResult(response?.text || '');
-              if (parsed && typeof parsed.code === 'string' && parsed.code.trim().length > 20) {
+              if (parsed && typeof parsed.code === 'string' && parsed.code.trim().length > 15) {
                 return {
                   title: parsed.title || cleanPrompt.slice(0, 40),
                   summary: parsed.summary || 'Your source code is ready to edit and export.',
@@ -7511,11 +7564,11 @@ Return ONLY raw valid JSON matching this exact schema:
 
     if (orKeys.length > 0) {
       const orKey = orKeys[0];
-      for (const orModel of ['google/gemini-2.5-flash-lite', 'openai/gpt-4o-mini', 'meta-llama/llama-3.3-70b-instruct']) {
+      for (const orModel of ['qwen/qwen-2.5-coder-32b-instruct', 'meta-llama/llama-3.3-70b-instruct', 'openai/gpt-4o-mini', 'google/gemini-2.5-flash-lite']) {
         codeTasks.push(
           (async () => {
             const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 12000);
+            const timer = setTimeout(() => controller.abort(), 16000);
             try {
               const orRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
                 method: 'POST',
@@ -7529,18 +7582,18 @@ Return ONLY raw valid JSON matching this exact schema:
                 body: JSON.stringify({
                   model: orModel,
                   messages: [
-                    { role: 'system', content: systemDirective },
+                    { role: 'system', content: orSystemDirective },
                     { role: 'user', content: userMessage },
                   ],
-                  temperature: 0.25,
-                  max_tokens: 3200,
+                  temperature: 0.15,
+                  max_tokens: 4096,
                 }),
               });
               clearTimeout(timer);
               if (!orRes.ok) throw new Error(`OpenRouter ${orRes.status}`);
               const orData: any = await orRes.json();
               const parsed = parseJsonResult(orData?.choices?.[0]?.message?.content || '');
-              if (parsed && typeof parsed.code === 'string' && parsed.code.trim().length > 20) {
+              if (parsed && typeof parsed.code === 'string' && parsed.code.trim().length > 15) {
                 return {
                   title: parsed.title || cleanPrompt.slice(0, 40),
                   summary: parsed.summary || 'Your source code is ready to edit and export.',
@@ -7565,7 +7618,7 @@ Return ONLY raw valid JSON matching this exact schema:
         const winner = await Promise.race([
           Promise.any(codeTasks),
           new Promise<never>((_, rej) => {
-            codeDeadlineTimer = setTimeout(() => rej(new Error('CodeGen global deadline')), 13000);
+            codeDeadlineTimer = setTimeout(() => rej(new Error('CodeGen global deadline')), 19000);
           }),
         ]);
         if (codeDeadlineTimer) clearTimeout(codeDeadlineTimer);

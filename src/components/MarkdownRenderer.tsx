@@ -17,7 +17,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, isL
 
 const ContentBlock: React.FC<{ content: string; isLight?: boolean }> = ({ content, isLight = false }) => {
   // Split content by code blocks ```
-  const codeBlockRegex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
+  const codeBlockRegex = /```([^\r\n`]*)\r?\n([\s\S]*?)```/g;
   const parts: React.ReactNode[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -35,7 +35,7 @@ const ContentBlock: React.FC<{ content: string; isLight?: boolean }> = ({ conten
       );
     }
 
-    const language = match[1] || 'code';
+    const language = (match[1] || 'code').trim() || 'code';
     const code = match[2];
     parts.push(
       <CodeSnippet key={`code-${match.index}`} language={language} code={code} isLight={isLight} />

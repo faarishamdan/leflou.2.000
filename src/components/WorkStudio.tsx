@@ -296,7 +296,7 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 18000);
+    const timer = setTimeout(() => controller.abort(), 28000);
     try {
       const res = await fetch('/api/generate-code', {
         method: 'POST',
@@ -475,13 +475,16 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
     if (settings.soundEffects) playUiSound('send');
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20000);
+    const timer = setTimeout(() => controller.abort(), 30000);
 
     try {
       const res = await fetch('/api/generate-document', {
         method: 'POST',
         signal: controller.signal,
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(settings.secondaryApiKey ? { 'x-custom-api-key': settings.secondaryApiKey } : {}),
+        },
         body: JSON.stringify({
           topic: cleanTopic,
           docType: activeType,

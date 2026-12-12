@@ -25,7 +25,24 @@ export function detectDynamicRoute(prompt: string): DynamicRouteInfo {
     };
   }
 
-  // 2. Code, Python, Scripts & Debugging
+  // 2. Reports, Essays, Proposals & Structured Writing (check before Code so reports about tech/languages stay reports)
+  if (
+    /\b(report|whitepaper|case study|executive summary|research paper|essay|article|proposal|study guide|briefing)\b/i.test(
+      lower
+    ) &&
+    !/\b(code only|only code|just code|write code|python script|generate code)\b/i.test(lower)
+  ) {
+    return {
+      id: 'writing',
+      label: 'Report & Document Architect',
+      systemHint:
+        'Dynamic Mode: Prompt-Grounded Report Writer. Write a comprehensive, structured Markdown report directly covering every aspect, comparison, metric, and instruction in the user prompt.',
+      enableWebSearch: false,
+      enableDeepThinking: true,
+    };
+  }
+
+  // 3. Code, Python, Scripts & Debugging
   if (
     /\b(python|script|code|function|class|algorithm|debug|bug|error|traceback|sql|java|c\+\+|rust|golang|bash|regex|api|json|refactor|automate|pandas|numpy|fastapi|flask)\b/i.test(
       lower
